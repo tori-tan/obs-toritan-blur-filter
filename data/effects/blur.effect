@@ -1,0 +1,450 @@
+/*
+ * Blur / Mosaic Filter for OBS - shader
+ *
+ * Techniques:
+ *   Passthrough   : copy (also used for box-mip downscale)
+ *   BlurGauss     : separable gaussian (blur_dir + blur_texels)   [type: blur]
+ *   BlurMotion    : directional/motion blur (blur_dir, proc_size.x)[type: blur(line)]
+ *   MosaicSquare  : square mosaic                                  [type: mosaic]
+ *   MosaicTri     : triangle mosaic                                [type: mosaic(tri)]
+ *   MosaicHex     : hexagon mosaic                                 [type: mosaic(hex)]
+ *   Crystallize   : voronoi cells                                  [type: crystal]
+ *   Dot           : color-halftone style dots                      [type: dot]
+ *   MaskBuild     : evaluate mask objects -> coverage (R)
+ *   Composite     : out = lerp(orig, processed, mask*blend)
+ *   MaskView      : show the (blurred) mask, blend NOT applied
+ *
+ * Implementation rules (docs/SPECIFICATION.md 5.3):
+ *   - avoid `if`; gate with lerp / step / smoothstep
+ *   - no `for` loops; taps and mask objects are macro-unrolled
+ */
+
+uniform float4x4 ViewProj;
+uniform texture2d image;
+
+uniform texture2d orig_tex; /* original (Composite)            */
+uniform texture2d mask_tex; /* mask coverage (Composite/View)  */
+
+uniform float2 texel;     /* 1 / current target size           */
+uniform float2 uv_size;   /* current target size in px         */
+uniform float2 proc_size; /* blur radius / cell size in px (X,Y) */
+
+uniform float blur_texels; /* gaussian radius in current texels */
+uniform float2 blur_dir;   /* (1,0)/(0,1) for gauss, (cos,sin) motion */
+uniform float angle;       /* dot screen rotation in radians          */
+
+uniform float cell_sample;    /* 0 = centre, 1 = average        */
+uniform float crystal_jitter; /* voronoi seed jitter (0..1)     */
+uniform float blend;       /* 0 = original .. 1 = processed     */
+
+uniform float dot_bg_mode;     /* 0 = source, 1 = custom        */
+uniform float4 dot_bg_color;   /* custom background (RGBA)      */
+uniform float dot_contrast;    /* dot radius luma response      */
+
+uniform float use_mask;  /* 0 => mask is 1 everywhere           */
+uniform float mask_base; /* base coverage (1 normal, 0 inverted)*/
+
+/* --- post-effect colour grade (applied to the processed image) --- */
+uniform float color_enable; /* 0/1                              */
+uniform float brightness;   /* additive  (-1..1)                */
+uniform float contrast;     /* around 0.5 (0..2)                */
+uniform float saturation;   /* 0 grey .. 2                      */
+uniform float hue;          /* rotation in radians              */
+uniform float gamma;        /* 0.1..3                           */
+
+uniform float4 mask_objs[16]; /* x, y, w, h (normalised)        */
+uniform float4 mask_meta[16]; /* shape, mode, enable, unused    */
+
+sampler_state textureSampler {
+	Filter   = Linear;
+	AddressU = Clamp;
+	AddressV = Clamp;
+};
+
+struct VertInOut {
+	float4 pos : POSITION;
+	float2 uv  : TEXCOORD0;
+};
+
+VertInOut VSDefault(VertInOut v)
+{
+	VertInOut o;
+	o.pos = mul(float4(v.pos.xyz, 1.0), ViewProj);
+	o.uv  = v.uv;
+	return o;
+}
+
+/* Sin-free 2D hash (Dave Hoskins, hash22): stable per cell id, x/y independent,
+ * well distributed. Keyed only on the integer cell index => identical every
+ * frame (no flicker), which is what lets the voronoi work as a steady mosaic
+ * rather than a one-shot Photoshop filter. Sin-free so it does not degrade into
+ * a regular-looking pattern at small cell sizes / high resolution (large cell
+ * indices), where sin()'s argument grows and loses precision. */
+float2 hash2(float2 p)
+{
+	float3 p3 = frac(p.xyx * float3(0.1031, 0.1030, 0.0973));
+	p3 += dot(p3, p3.yzx + 33.33);
+	return frac((p3.xx + p3.yz) * p3.zy);
+}
+
+/* One sample at `centerUV`, or a 4-tap average inside the cell (cell_sample). */
+float4 sampleCell(float2 centerUV, float2 cellPx)
+{
+	float4 c0 = image.Sample(textureSampler, centerUV);
+
+	float2 q = (cellPx * 0.25) * texel;
+	float4 a = image.Sample(textureSampler, centerUV + float2(-q.x, -q.y));
+	a += image.Sample(textureSampler, centerUV + float2(q.x, -q.y));
+	a += image.Sample(textureSampler, centerUV + float2(-q.x, q.y));
+	a += image.Sample(textureSampler, centerUV + float2(q.x, q.y));
+	a *= 0.25;
+
+	return lerp(c0, a, cell_sample);
+}
+
+/* Coverage of one mask object at uv: 1 inside, 0 outside (1px-ish AA). */
+float objCoverage(float2 uv, float4 r, float4 meta)
+{
+	float2 c = r.xy + r.zw * 0.5;
+	float2 hw = max(r.zw * 0.5, float2(1e-4, 1e-4));
+	float2 d = (uv - c) / hw;
+	float2 ad = abs(d);
+
+	float aa = 0.012;
+	float rx = 1.0 - smoothstep(1.0 - aa, 1.0 + aa, ad.x);
+	float ry = 1.0 - smoothstep(1.0 - aa, 1.0 + aa, ad.y);
+	float rect = rx * ry;
+
+	float dist = length(d);
+	float ell = 1.0 - smoothstep(1.0 - aa, 1.0 + aa, dist);
+
+	return lerp(rect, ell, meta.x); /* shape: 0 rect, 1 ellipse */
+}
+
+/* Post-effect colour grade: brightness -> contrast -> gamma -> saturation ->
+ * hue. Hue is a luma-preserving rotation about the (1,1,1) axis (Rodrigues),
+ * so no branches are needed. Gated by color_enable. */
+float3 colorGrade(float3 c)
+{
+	float3 g = c + brightness;
+	g = (g - 0.5) * contrast + 0.5;
+	g = pow(max(g, 0.0), 1.0 / max(gamma, 0.0001));
+
+	float l = dot(g, float3(0.299, 0.587, 0.114));
+	g = lerp(float3(l, l, l), g, saturation);
+
+	float3 k = float3(0.57735027, 0.57735027, 0.57735027);
+	float cs = cos(hue);
+	g = g * cs + cross(k, g) * sin(hue) + k * dot(k, g) * (1.0 - cs);
+
+	return lerp(c, saturate(g), color_enable);
+}
+
+/* ===================== Passthrough ===================== */
+float4 PSPassthrough(VertInOut v) : TARGET
+{
+	return image.Sample(textureSampler, v.uv);
+}
+
+/* ===================== Gaussian (separable) ===================== */
+#define GTAP(i) { float d = (i) * g_step; float w = exp(-d * d / g_2s2); \
+		  acc += image.Sample(textureSampler, v.uv + blur_dir * texel * d) * w; wsum += w; }
+
+float4 PSBlurGauss(VertInOut v) : TARGET
+{
+	float g_step = blur_texels / 6.0;
+	float sigma = max(blur_texels / 2.5, 0.5);
+	float g_2s2 = 2.0 * sigma * sigma;
+
+	float4 acc = float4(0.0, 0.0, 0.0, 0.0);
+	float wsum = 0.0;
+	GTAP(-6) GTAP(-5) GTAP(-4) GTAP(-3) GTAP(-2) GTAP(-1)
+	GTAP(0)
+	GTAP(1) GTAP(2) GTAP(3) GTAP(4) GTAP(5) GTAP(6)
+
+	return acc / max(wsum, 0.0001);
+}
+
+/* ===================== Motion (directional) ===================== */
+#define MTAP(i) { float t = (i) / 12.0; \
+		  acc += image.Sample(textureSampler, v.uv + blur_dir * texel * (t * half_px)); wsum += 1.0; }
+
+float4 PSBlurMotion(VertInOut v) : TARGET
+{
+	float half_px = proc_size.x * 0.5;
+
+	float4 acc = float4(0.0, 0.0, 0.0, 0.0);
+	float wsum = 0.0;
+	MTAP(-12) MTAP(-11) MTAP(-10) MTAP(-9) MTAP(-8) MTAP(-7)
+	MTAP(-6) MTAP(-5) MTAP(-4) MTAP(-3) MTAP(-2) MTAP(-1)
+	MTAP(0)
+	MTAP(1) MTAP(2) MTAP(3) MTAP(4) MTAP(5) MTAP(6)
+	MTAP(7) MTAP(8) MTAP(9) MTAP(10) MTAP(11) MTAP(12)
+
+	return acc / max(wsum, 0.0001);
+}
+
+/* ===================== Mosaic: square ===================== */
+float4 PSMosaicSquare(VertInOut v) : TARGET
+{
+	float2 cell = max(proc_size, float2(1.0, 1.0));
+	float2 px = v.uv * uv_size;
+	float2 idx = floor(px / cell);
+	float2 centerUV = ((idx + 0.5) * cell) / uv_size;
+	return sampleCell(centerUV, cell);
+}
+
+/* ===================== Mosaic: triangle (equilateral) =====================
+ * Tile equilateral triangles. Work in the 60-degree rhombus lattice whose basis
+ * is e1=(s,0), e2=(s/2,h) with h = s*sqrt(3)/2: both edges and the short diagonal
+ * have length s, so each rhombus splits into two equilateral triangles. We find
+ * which lattice cell + which half the pixel is in, then sample that triangle's
+ * centroid. `s` is the geometric mean of proc_size so it stays equilateral
+ * regardless of the aspect slider. */
+float4 PSMosaicTri(VertInOut v) : TARGET
+{
+	float s = max(sqrt(proc_size.x * proc_size.y), 1.0);
+	float h = s * 0.8660254; /* sqrt(3)/2 */
+	float2 px = v.uv * uv_size;
+
+	float a = px.x / s - px.y / (2.0 * h);
+	float b = px.y / h;
+	float ia = floor(a), ib = floor(b);
+	float fa = a - ia, fb = b - ib;
+
+	float upper = step(1.0, fa + fb);
+	float2 cen = lerp(float2(1.0 / 3.0, 1.0 / 3.0), float2(2.0 / 3.0, 2.0 / 3.0), upper) + float2(ia, ib);
+
+	float2 cpx = float2(s * cen.x + (s * 0.5) * cen.y, h * cen.y);
+	float2 centerUV = cpx / uv_size;
+	return sampleCell(centerUV, float2(s, s));
+}
+
+/* Always-positive modulo (matches GLSL mod). HLSL fmod takes the sign of the
+ * dividend, so for negative inputs (near the top/left edges) it disagrees with
+ * the tiling and breaks the hex cells there. floor-based mod is correct for
+ * negative inputs on every backend. */
+float2 modPos(float2 x, float2 m)
+{
+	return x - m * floor(x / m);
+}
+
+/* ===================== Mosaic: hexagon ===================== */
+float4 PSMosaicHex(VertInOut v) : TARGET
+{
+	float2 cell = max(proc_size, float2(1.0, 1.0));
+	float2 p = (v.uv * uv_size) / cell;
+
+	float2 r = float2(1.0, 1.7320508);
+	float2 h = r * 0.5;
+	float2 a = modPos(p, r) - h;
+	float2 b = modPos(p - h, r) - h;
+	float2 gv = lerp(b, a, step(dot(a, a), dot(b, b)));
+	float2 center_p = p - gv;
+
+	float2 centerUV = (center_p * cell) / uv_size;
+	return sampleCell(centerUV, cell);
+}
+
+/* ===================== Crystallize (voronoi) ===================== */
+/* Jitter is centred on the cell so `amp` (= crystal_jitter) scales how far seeds
+ * wander: 0 => seeds at cell centres (regular grid), 1 => full random (organic
+ * glass). `amp` is a local read of crystal_jitter so the uniform is referenced
+ * in the function body (not only inside this macro). */
+#define VORO(ox, oy) { float2 g = float2(ox, oy); float2 id = base + g; \
+		       float2 j = (hash2(id) - 0.5) * amp + 0.5; \
+		       float2 diff = (g + j) - fr; float dd = dot(diff, diff); \
+		       float take = step(dd, bestD); bestD = lerp(bestD, dd, take); \
+		       bestSeed = lerp(bestSeed, id + j, take); }
+
+float4 PSCrystallize(VertInOut v) : TARGET
+{
+	float2 cell = max(proc_size, float2(1.0, 1.0));
+	float2 p = (v.uv * uv_size) / cell;
+	float2 base = floor(p);
+	float2 fr = frac(p);
+	float amp = crystal_jitter;
+
+	/* 5x5 search so seeds can wander up to ~1.5 cells out (crystal_jitter up to
+	 * 2.0) and still be found. Initial "nearest distance" must exceed the largest
+	 * possible dd in this search (~24). A finite literal is used on purpose: a
+	 * huge sentinel like 1e9 did not survive the effect compile, leaving
+	 * step(dd, bestD) always 0 so the seed never updated => a regular grid. */
+	float bestD = 64.0;
+	float2 bestSeed = base + 0.5;
+	VORO(-2, -2) VORO(-1, -2) VORO(0, -2) VORO(1, -2) VORO(2, -2)
+	VORO(-2, -1) VORO(-1, -1) VORO(0, -1) VORO(1, -1) VORO(2, -1)
+	VORO(-2, 0)  VORO(-1, 0)  VORO(0, 0)  VORO(1, 0)  VORO(2, 0)
+	VORO(-2, 1)  VORO(-1, 1)  VORO(0, 1)  VORO(1, 1)  VORO(2, 1)
+	VORO(-2, 2)  VORO(-1, 2)  VORO(0, 2)  VORO(1, 2)  VORO(2, 2)
+
+	float2 centerUV = (bestSeed * cell) / uv_size;
+	return sampleCell(centerUV, cell);
+}
+
+/* ===================== Dot (color halftone) =====================
+ * The halftone grid can be rotated by `angle` (around the image centre). We do
+ * the cell math in the rotated frame, then rotate the cell centre back to image
+ * space to fetch its colour. Distances are rotation-invariant, so the dots stay
+ * round. */
+float4 PSDot(VertInOut v) : TARGET
+{
+	float2 cell = max(proc_size, float2(1.0, 1.0));
+	float2 px = v.uv * uv_size;
+	float2 c = uv_size * 0.5;
+
+	float ca = cos(angle), sa = sin(angle);
+	float2 d0 = px - c;
+	float2 rp = float2(ca * d0.x + sa * d0.y, -sa * d0.x + ca * d0.y) + c; /* R(-angle) */
+
+	float2 idx = floor(rp / cell);
+	float2 centerR = (idx + 0.5) * cell;
+
+	float2 e = centerR - c;
+	float2 centerPx = float2(ca * e.x - sa * e.y, sa * e.x + ca * e.y) + c; /* R(+angle) */
+	float2 centerUV = centerPx / uv_size;
+
+	float4 col = image.Sample(textureSampler, centerUV);
+	float lum = saturate(dot(col.rgb, float3(0.299, 0.587, 0.114)) * dot_contrast);
+	float radius = sqrt(lum) * 0.5;
+
+	float2 d = (rp - centerR) / cell; /* -0.5 .. 0.5, in rotated frame */
+	float dist = length(d);
+	float aa = 0.5 / max(min(cell.x, cell.y), 1.0) + 0.01;
+	float inside = 1.0 - smoothstep(radius - aa, radius + aa, dist);
+
+	float4 src = image.Sample(textureSampler, v.uv);
+	float4 bg = lerp(src, dot_bg_color, dot_bg_mode);
+	return lerp(bg, col, inside);
+}
+
+/* ===================== Mask build ===================== */
+#define MOBJ(i) { float c = objCoverage(v.uv, mask_objs[i], mask_meta[i]) * mask_meta[i].z; \
+		  m = lerp(max(m, c), m * (1.0 - c), mask_meta[i].y); }
+
+float4 PSMaskBuild(VertInOut v) : TARGET
+{
+	float m = mask_base;
+	MOBJ(0)  MOBJ(1)  MOBJ(2)  MOBJ(3)
+	MOBJ(4)  MOBJ(5)  MOBJ(6)  MOBJ(7)
+	MOBJ(8)  MOBJ(9)  MOBJ(10) MOBJ(11)
+	MOBJ(12) MOBJ(13) MOBJ(14) MOBJ(15)
+	return float4(m, m, m, 1.0);
+}
+
+/* ===================== Composite ===================== */
+float4 PSComposite(VertInOut v) : TARGET
+{
+	float4 proc = image.Sample(textureSampler, v.uv);
+	proc.rgb = colorGrade(proc.rgb);
+	float4 orig = orig_tex.Sample(textureSampler, v.uv);
+	float m = lerp(1.0, mask_tex.Sample(textureSampler, v.uv).r, use_mask);
+	float a = saturate(m * blend);
+	return lerp(orig, proc, a);
+}
+
+/* ===================== Mask view (debug) ===================== */
+float4 PSMaskView(VertInOut v) : TARGET
+{
+	float m = lerp(1.0, mask_tex.Sample(textureSampler, v.uv).r, use_mask);
+	return float4(m, m, m, 1.0);
+}
+
+technique Passthrough
+{
+	pass
+	{
+		vertex_shader = VSDefault(v);
+		pixel_shader  = PSPassthrough(v);
+	}
+}
+
+technique BlurGauss
+{
+	pass
+	{
+		vertex_shader = VSDefault(v);
+		pixel_shader  = PSBlurGauss(v);
+	}
+}
+
+technique BlurMotion
+{
+	pass
+	{
+		vertex_shader = VSDefault(v);
+		pixel_shader  = PSBlurMotion(v);
+	}
+}
+
+technique MosaicSquare
+{
+	pass
+	{
+		vertex_shader = VSDefault(v);
+		pixel_shader  = PSMosaicSquare(v);
+	}
+}
+
+technique MosaicTri
+{
+	pass
+	{
+		vertex_shader = VSDefault(v);
+		pixel_shader  = PSMosaicTri(v);
+	}
+}
+
+technique MosaicHex
+{
+	pass
+	{
+		vertex_shader = VSDefault(v);
+		pixel_shader  = PSMosaicHex(v);
+	}
+}
+
+technique Crystallize
+{
+	pass
+	{
+		vertex_shader = VSDefault(v);
+		pixel_shader  = PSCrystallize(v);
+	}
+}
+
+technique Dot
+{
+	pass
+	{
+		vertex_shader = VSDefault(v);
+		pixel_shader  = PSDot(v);
+	}
+}
+
+technique MaskBuild
+{
+	pass
+	{
+		vertex_shader = VSDefault(v);
+		pixel_shader  = PSMaskBuild(v);
+	}
+}
+
+technique Composite
+{
+	pass
+	{
+		vertex_shader = VSDefault(v);
+		pixel_shader  = PSComposite(v);
+	}
+}
+
+technique MaskView
+{
+	pass
+	{
+		vertex_shader = VSDefault(v);
+		pixel_shader  = PSMaskView(v);
+	}
+}
